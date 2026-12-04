@@ -359,6 +359,9 @@ public final class RaftNode {
     /** One unit of time has passed. */
     public void tick() {
         ticks++;
+        if (!lingering.isEmpty() && lingering.values().removeIf(r -> ticks > r.until())) {
+            notifyPeers();
+        }
         if (role == Role.LEADER) {
             heartbeatElapsed++;
             if (heartbeatElapsed >= config.heartbeatTicks()) {
@@ -606,6 +609,13 @@ public final class RaftNode {
 
     private record Removed(long index, long until, String info) {}
 
+    /**
+     * Servers that dropped out of the membership this node uses, still reachable for a few election timeouts. A follower must
+     * keep answering the leader that removed itself (its replies are what let the removal commit) and one that was just
+     * removed must still hear the answers to its last messages, so the layer above is told to keep them until this runs out.
+     */
+    private final Map<Integer, Removed> lingering = new HashMap<>();
+
     /** A learner that is still not level after this many election timeouts is dropped (the server may never have started). */
     private static final int LEARNER_GIVE_UP_ELECTION_TIMEOUTS = 200;
 
@@ -665,6 +675,12 @@ public final class RaftNode {
         peers = List.copyOf(voters);
         majority = next.size() / 2 + 1;
         if (old != null) {
+            for (Map.Entry<Integer, String> e : old.members().entrySet()) {
+                if (e.getKey() != id && !next.contains(e.getKey())) {
+                    lingering.put(e.getKey(), new Removed(0, ticks + 3L * config.electionTimeoutMaxTicks(), e.getValue()));
+                }
+            }
+            lingering.keySet().removeIf(next::contains); // a change undone, or a server added back
             membershipChanges++;
             if (role == Role.LEADER) {
                 syncLeaderState(old);
@@ -719,6 +735,9 @@ public final class RaftNode {
         }
         for (Map.Entry<Integer, Removed> e : removedPending.entrySet()) {
             all.put(e.getKey(), e.getValue().info());
+        }
+        for (Map.Entry<Integer, Removed> e : lingering.entrySet()) {
+            all.putIfAbsent(e.getKey(), e.getValue().info());
         }
         membershipListener.peersChanged(all);
     }

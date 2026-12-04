@@ -53,6 +53,9 @@ final class NodeRuntime implements AutoCloseable {
     private volatile long preVoteRounds;  // pre-vote rounds this node started (0 unless --pre-vote)
     private volatile long preVotesDenied; // pre-vote requests this node refused
     private volatile long transfersStarted; // leadership transfers this node started
+    private volatile boolean member;      // this node is a voter in the membership it knows
+    private volatile java.util.Set<Integer> memberIds = java.util.Set.of();
+    private volatile long membershipChanges;
 
     /**
      * @param maxBatch group commit: the loop runs at most this many queued tasks in a row, without waiting, and proposes the client writes among them with ONE log append (one
@@ -190,6 +193,18 @@ final class NodeRuntime implements AutoCloseable {
         return transfersStarted;
     }
 
+    boolean isMember() {
+        return member;
+    }
+
+    java.util.Set<Integer> memberIds() {
+        return memberIds;
+    }
+
+    long membershipChanges() {
+        return membershipChanges;
+    }
+
     RaftNode raftNodeForServer() {
         return node;
     }
@@ -304,6 +319,12 @@ final class NodeRuntime implements AutoCloseable {
         preVoteRounds = node.preVoteRoundsStarted();
         preVotesDenied = node.preVotesDenied();
         transfersStarted = node.transfersStarted();
+        long changes = node.membershipChanges();
+        if (changes != membershipChanges || memberIds.isEmpty()) {
+            membershipChanges = changes;
+            memberIds = java.util.Set.copyOf(node.members().keySet());
+        }
+        member = node.isMember();
     }
 
     @Override

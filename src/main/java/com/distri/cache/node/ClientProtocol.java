@@ -18,12 +18,20 @@ final class ClientProtocol {
     static final byte GET = 3;
     /** Admin: hand leadership to the server whose id is the decimal number in {@code key}. Not a cache operation. */
     static final byte TRANSFER = 4;
+    /** Admin: add the server whose id is the decimal number in {@code key}; {@code value} is its "host:peerPort:clientPort". */
+    static final byte ADD_SERVER = 5;
+    /** Admin: remove the server whose id is the decimal number in {@code key}. */
+    static final byte REMOVE_SERVER = 6;
+    /** Admin: this server's view of the membership (any server answers, not only the leader). */
+    static final byte MEMBERS = 7;
 
     static final byte OK = 0;
     static final byte NOT_LEADER = 1;
     static final byte UNKNOWN = 2;
     static final byte STALE = 3;
     static final byte ERROR = 4;
+    /** Try again shortly: a membership change cannot start yet (an earlier one is not committed, or a new leader has not committed its first entry). */
+    static final byte BUSY = 5;
 
     static final int MAX_KEY_BYTES = 64 * 1024;
     static final int MAX_VALUE_BYTES = 4 * 1024 * 1024;
@@ -55,7 +63,7 @@ final class ClientProtocol {
     static Request decodeRequest(byte[] data) throws IOException {
         DataInputStream in = new DataInputStream(new ByteArrayInputStream(data));
         byte op = in.readByte();
-        if (op != SET && op != DEL && op != GET && op != TRANSFER) {
+        if (op != SET && op != DEL && op != GET && op != TRANSFER && op != ADD_SERVER && op != REMOVE_SERVER && op != MEMBERS) {
             throw new IOException("unknown operation " + op);
         }
         long clientId = in.readLong();

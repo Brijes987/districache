@@ -51,7 +51,7 @@ final class PeerTransport implements Transport, AutoCloseable {
     private static final int HANDSHAKE_TIMEOUT_MILLIS = 3_000;
 
     private final int selfId;
-    private final Map<Integer, InetSocketAddress> peers;
+    private final Map<Integer, InetSocketAddress> peers = new ConcurrentHashMap<>(); // changes with the group's membership
     private final byte[] secret;
     private final Sink sink;
     private final Map<Integer, BlockingQueue<byte[]>> queues = new ConcurrentHashMap<>();
@@ -60,6 +60,7 @@ final class PeerTransport implements Transport, AutoCloseable {
     private final Semaphore inboundSlots;
     private final AtomicLong dropped = new AtomicLong();
     private volatile boolean closed;
+    private volatile boolean started;
     private volatile Set<Integer> blockedOut = Set.of(); // messages to these peers are dropped
     private volatile Set<Integer> blockedIn = Set.of();  // messages from these peers are dropped
     private ServerSocket serverSocket;
@@ -74,10 +75,10 @@ final class PeerTransport implements Transport, AutoCloseable {
             javax.net.ssl.SSLContext tls) {
         this.tls = tls;
         this.selfId = selfId;
-        this.peers = Map.copyOf(peers);
+        this.peers.putAll(peers);
         this.secret = secret == null ? null : secret.clone();
         this.sink = sink;
-        this.inboundSlots = new Semaphore(Math.max(4, peers.size() * 4));
+        this.inboundSlots = new Semaphore(Math.max(32, peers.size() * 4));
         for (int peer : peers.keySet()) {
             queues.put(peer, new ArrayBlockingQueue<>(QUEUE_CAPACITY));
             queuedBytes.put(peer, new AtomicLong());
@@ -89,9 +90,48 @@ final class PeerTransport implements Transport, AutoCloseable {
         serverSocket.setReuseAddress(true);
         serverSocket.bind(new InetSocketAddress(InetAddress.getByName(bindHost), port));
         spawn("raft-accept-" + selfId, this::acceptLoop);
-        for (Map.Entry<Integer, InetSocketAddress> peer : peers.entrySet()) {
-            spawn("raft-send-" + selfId + "-to-" + peer.getKey(), () -> sendLoop(peer.getKey(), peer.getValue()));
+        synchronized (this) {
+            started = true;
+            for (Map.Entry<Integer, InetSocketAddress> peer : peers.entrySet()) {
+                spawnSender(peer.getKey(), peer.getValue());
+            }
         }
+    }
+
+    private void spawnSender(int peer, InetSocketAddress address) {
+        spawn("raft-send-" + selfId + "-to-" + peer, () -> sendLoop(peer, address));
+    }
+
+    /**
+     * Makes {@code wanted} the set of servers this one talks to (the group changed). A server no longer wanted stops being
+     * sent to and its queue is dropped; a new one gets a queue and a sending thread; one whose address changed is
+     * reconnected. May be called from any thread, before or after {@link #start}. This server's own id is ignored.
+     */
+    synchronized void setPeers(Map<Integer, InetSocketAddress> wanted) {
+        for (Integer id : new java.util.ArrayList<>(peers.keySet())) {
+            if (!wanted.containsKey(id)) {
+                peers.remove(id);
+                queues.remove(id);
+                queuedBytes.remove(id);
+            }
+        }
+        for (Map.Entry<Integer, InetSocketAddress> e : wanted.entrySet()) {
+            int id = e.getKey();
+            if (id == selfId || e.getValue().equals(peers.get(id))) {
+                continue;
+            }
+            queues.put(id, new ArrayBlockingQueue<>(QUEUE_CAPACITY));
+            queuedBytes.put(id, new AtomicLong());
+            peers.put(id, e.getValue());
+            if (started && !closed) {
+                spawnSender(id, e.getValue());
+            }
+        }
+    }
+
+    /** The ids of the servers this one currently sends to. For diagnostics and tests. */
+    Set<Integer> peerIds() {
+        return Set.copyOf(peers.keySet());
     }
 
     int port() {
@@ -144,8 +184,11 @@ final class PeerTransport implements Transport, AutoCloseable {
     private void sendLoop(int peer, InetSocketAddress address) {
         BlockingQueue<byte[]> queue = queues.get(peer);
         AtomicLong waiting = queuedBytes.get(peer);
+        if (queue == null || waiting == null) {
+            return; // removed before this thread got going
+        }
         long backoff = 50;
-        while (!closed) {
+        while (!closed && address.equals(peers.get(peer))) {
             Socket socket = new Socket();
             try {
                 socket.connect(address, CONNECT_TIMEOUT_MILLIS);
@@ -163,7 +206,7 @@ final class PeerTransport implements Transport, AutoCloseable {
                     waiting.addAndGet(-stale.length); // anything queued while the link was down is stale
                 }
                 backoff = 50;
-                while (!closed) {
+                while (!closed && address.equals(peers.get(peer))) {
                     byte[] frame = queue.poll(200, TimeUnit.MILLISECONDS);
                     if (frame != null) {
                         waiting.addAndGet(-frame.length);
@@ -185,7 +228,7 @@ final class PeerTransport implements Transport, AutoCloseable {
                 sockets.remove(socket);
                 closeQuietly(socket);
             }
-            if (closed) {
+            if (closed || !address.equals(peers.get(peer))) {
                 return;
             }
             try {

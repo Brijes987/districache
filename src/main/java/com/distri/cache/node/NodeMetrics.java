@@ -78,6 +78,14 @@ final class NodeMetrics {
         registry.gauge("districache_raft_leadership_transfers",
                 "Leadership transfers this server started as leader (a transfer succeeded if another server's times_became_leader rose); only grows.",
                 () -> with(server, NodeRuntime::transfersStarted));
+        registry.gauge("districache_raft_members",
+                "Voting servers in the membership this server knows of (0 for a joiner that has not been told yet).",
+                () -> with(server, rt -> rt.memberIds().size()));
+        registry.gauge("districache_raft_is_member", "1 if this server votes in the group it knows of; 0 for a joiner not yet added or a removed server.",
+                () -> with(server, rt -> rt.isMember() ? 1 : 0));
+        registry.gauge("districache_raft_membership_changes",
+                "Times the membership this server uses changed since start (including a change undone by a new leader); only grows.",
+                () -> with(server, NodeRuntime::membershipChanges));
         registry.gauge("districache_raft_snapshot_index",
                 "Log index covered by this server's latest snapshot (entries up to it were dropped from the log); 0 for none.",
                 () -> with(server, NodeRuntime::snapshotIndex));

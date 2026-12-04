@@ -31,13 +31,18 @@ import java.util.Map;
  *                             off or has a live leader cannot raise the term; give every node the same setting
  * --snapshot-every N          snapshot the cache and drop the log it covers after every N applied entries
  *                              (default 10000; 0 = never: the log then grows without bound)
+ * --membership              allow servers to be added and removed while the group runs (give every server this flag;
+ *                             see docs/MEMBERSHIP.md). Without it the group is fixed.
+ * --join                     start as a NEW server of a running group (implies --membership): --members then lists a few
+ *                             existing servers and this one; it does nothing until the leader is told to add it
+ *                             (RemoteProbe add-server). Use it only for the first start; restart without it.
  * --metrics-port P             serve Prometheus metrics at http://127.0.0.1:P/metrics (--metrics-host H to bind elsewhere;
  *                              no authentication or TLS)
  * </pre>
  *
  * Passwords are read from files, not the command line, because command lines show up in process listings.
- * Every server in the group must be started with the same --members list. The group is fixed: there is no way to
- * add or remove servers while it runs.
+ * Every server that starts the group must be given the same --members list. Servers can be added and removed later only
+ * when every server runs with --membership.
  */
 public final class ReplicatedServerMain {
 
@@ -55,6 +60,8 @@ public final class ReplicatedServerMain {
         int maxBatch = ReplicatedServer.DEFAULT_MAX_BATCH;
         int snapshotEvery = 10_000;
         boolean preVote = false;
+        boolean membership = false;
+        boolean join = false;
         com.distri.cache.raft.ReplicatedCache.ReadMode readMode = com.distri.cache.raft.ReplicatedCache.ReadMode.LOG;
         String tlsKeystore = null;
         String tlsKeystorePasswordFile = null;
@@ -75,6 +82,11 @@ public final class ReplicatedServerMain {
                     case "--no-fsync" -> fsync = false;
                     case "--max-batch" -> maxBatch = Integer.parseInt(value(args, ++i));
                     case "--pre-vote" -> preVote = true;
+                    case "--membership" -> membership = true;
+                    case "--join" -> {
+                        join = true;
+                        membership = true;
+                    }
                     case "--snapshot-every" -> snapshotEvery = Integer.parseInt(value(args, ++i));
                     case "--read-mode" -> readMode = switch (value(args, ++i)) {
                         case "log" -> com.distri.cache.raft.ReplicatedCache.ReadMode.LOG;
@@ -101,7 +113,7 @@ public final class ReplicatedServerMain {
         } catch (IllegalArgumentException e) {
             System.err.println("error: " + e.getMessage());
             System.err.println("usage: ReplicatedServerMain --id N --members 0=host:peerPort:clientPort,... --data DIR"
-                    + " [--peer-secret-file F] [--client-secret-file F] [--tick-ms N] [--capacity N] [--no-fsync] [--max-batch N] [--snapshot-every N] [--pre-vote] [--read-mode log|read-index]"
+                    + " [--peer-secret-file F] [--client-secret-file F] [--tick-ms N] [--capacity N] [--no-fsync] [--max-batch N] [--snapshot-every N] [--pre-vote] [--membership] [--join] [--read-mode log|read-index]"
                     + " [--tls-keystore F --tls-keystore-password-file F --tls-truststore F --tls-truststore-password-file F]"
                     + " [--metrics-port P [--metrics-host H]]");
             System.exit(2);
@@ -121,6 +133,9 @@ public final class ReplicatedServerMain {
             System.err.println("WARNING: no --peer-secret-file: anyone who can reach the peer port can inject Raft messages.");
         }
         ReplicatedServer server = new ReplicatedServer(config).setMaxBatch(maxBatch).setReadMode(readMode);
+        if (membership) {
+            server.enableMembership(join);
+        }
         if (tlsKeystore != null) {
             server.setTls(com.distri.cache.server.Tls.mutualContext(Path.of(tlsKeystore),
                     readPassword(tlsKeystorePasswordFile), Path.of(tlsTruststore),

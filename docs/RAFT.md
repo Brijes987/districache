@@ -243,7 +243,7 @@ target is down or cannot catch up, the transfer silently times out and the calle
 
 ## Membership changes
 
-One server at a time, with learner catch-up; Raft core and simulator only so far. See [MEMBERSHIP.md](MEMBERSHIP.md).
+One server at a time, with learner catch-up, in the simulator and on real servers (`--membership`, `--join`). See [MEMBERSHIP.md](MEMBERSHIP.md).
 
 ## Network partitions on real servers (`RealPartitionLinearizabilityTest`)
 
@@ -288,7 +288,7 @@ Docker runs in docs/DOCKER.md are a separate and less clean result.
 - TLS for the replicated mode is optional (`--tls-*` options, see SECURITY.md) and its cost is unmeasured. Without it, peer and client traffic is not encrypted.
 - By default reads go through the log, so they are as costly as writes. `--read-mode read-index` avoids that (READ_INDEX.md); its gain is measured, and only clear with fsync on and few clients. There is no lease optimisation.
 - Snapshots and log compaction exist (SNAPSHOTS.md); a snapshot is sent in chunks and limited to 128 MiB (SNAPSHOTS.md).
-- On real servers the group is fixed. Adding and removing a server works in the Raft core and simulator only (MEMBERSHIP.md).
+- The group is fixed unless every server runs with `--membership`; then servers can be added and removed one at a time (MEMBERSHIP.md). Joint consensus (several at once) is not implemented.
 
 ## Why not a monitor-based failover or data migration
 

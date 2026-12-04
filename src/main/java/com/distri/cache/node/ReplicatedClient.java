@@ -30,7 +30,7 @@ public final class ReplicatedClient implements AutoCloseable {
     private static final String ROLE = "raft-client";
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    private final List<InetSocketAddress> servers;
+    private List<InetSocketAddress> servers;
     private final byte[] secret;
     private final javax.net.ssl.SSLContext tls; // null: plain TCP
     private final long operationTimeoutMillis;
@@ -107,6 +107,87 @@ public final class ReplicatedClient implements AutoCloseable {
         return execute(ClientProtocol.TRANSFER, Integer.toString(serverId), "", -1).found();
     }
 
+    /** What a server knows of the group: see {@link #members()}. */
+    public record Members(java.util.Map<Integer, ReplicatedServer.Member> voters, java.util.Set<Integer> learners,
+            boolean changePending, boolean answeringServerVotes) {}
+
+    /**
+     * Asks the leader to add a server (docs/MEMBERSHIP.md). The new server must already be running as a joiner. The leader first
+     * catches it up as a non-voting learner and makes it a voter when it is level, so this returns BEFORE the server votes:
+     * poll {@link #members()} to see it appear in {@code voters}. A leader that cannot start a change yet is retried until
+     * the deadline.
+     *
+     * @return true if the addition started, false if the server is already a voter
+     */
+    public synchronized boolean addServer(int serverId, String host, int peerPort, int clientPort)
+            throws ReplicatedClientException {
+        String address = host + ":" + peerPort + ":" + clientPort;
+        boolean started = execute(ClientProtocol.ADD_SERVER, Integer.toString(serverId), address, -1).found();
+        InetSocketAddress clientAddress = new InetSocketAddress(host, clientPort);
+        if (!servers.contains(clientAddress)) {
+            List<InetSocketAddress> grown = new java.util.ArrayList<>(servers);
+            grown.add(clientAddress); // so a redirect to it, once it leads, can be followed
+            servers = List.copyOf(grown);
+        }
+        return started;
+    }
+
+    /**
+     * Asks the leader to remove a server from the voters. The leader may be the one removed: it keeps leading until the removal
+     * commits and then hands over. Returns when the removal has started, not when it has committed.
+     *
+     * @return true if the removal started, false if that server is not a voter
+     */
+    public synchronized boolean removeServer(int serverId) throws ReplicatedClientException {
+        return execute(ClientProtocol.REMOVE_SERVER, Integer.toString(serverId), "", -1).found();
+    }
+
+    /** The membership as the voter this client is talking to sees it (a follower can be a little behind the leader; a server that is not a voter sends the client elsewhere). */
+    public synchronized Members members() throws ReplicatedClientException {
+        ClientProtocol.Response r = execute(ClientProtocol.MEMBERS, "", "", -1);
+        String[] parts = r.value().split(";", -1);
+        if (parts.length != 3) {
+            throw new ReplicatedClientException("malformed membership answer: " + r.value(), false, null);
+        }
+        java.util.Map<Integer, ReplicatedServer.Member> voters = new java.util.TreeMap<>();
+        if (!parts[0].isEmpty()) {
+            for (String entry : parts[0].split(",")) {
+                String[] idAndAddress = entry.split("=", 2);
+                ReplicatedServer.Member m = idAndAddress.length == 2 ? ReplicatedServer.decodeMember(idAndAddress[1]) : null;
+                if (m == null) {
+                    throw new ReplicatedClientException("malformed membership answer: " + r.value(), false, null);
+                }
+                voters.put(Integer.parseInt(idAndAddress[0]), m);
+            }
+        }
+        java.util.Set<Integer> learners = new java.util.TreeSet<>();
+        if (!parts[1].isEmpty()) {
+            for (String id : parts[1].split(",")) {
+                learners.add(Integer.parseInt(id));
+            }
+        }
+        return new Members(java.util.Collections.unmodifiableMap(voters), java.util.Collections.unmodifiableSet(learners),
+                parts[2].equals("1"), r.found());
+    }
+
+    /**
+     * Replaces this client's list of servers with the voters' client addresses, as the server it is talking to knows them. Call
+     * it now and then if servers are added and removed, so that the client can find a leader that was not in the list it started with.
+     */
+    public synchronized void refreshServers() throws ReplicatedClientException {
+        Members m = members();
+        if (m.voters().isEmpty()) {
+            return;
+        }
+        List<InetSocketAddress> fresh = new java.util.ArrayList<>();
+        for (ReplicatedServer.Member v : m.voters().values()) {
+            fresh.add(new InetSocketAddress(v.host(), v.clientPort()));
+        }
+        disconnect();
+        servers = List.copyOf(fresh);
+        target = RANDOM.nextInt(servers.size());
+    }
+
     public long clientId() {
         return clientId;
     }
@@ -155,6 +236,7 @@ public final class ReplicatedClient implements AutoCloseable {
                         }
                         break;
                     case ClientProtocol.UNKNOWN:
+                    case ClientProtocol.BUSY:
                         sleep(pause);
                         pause = Math.min(pause * 2, 400);
                         break;

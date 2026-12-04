@@ -38,6 +38,8 @@ final class TestCluster implements AutoCloseable {
     boolean preVote;                                   // set before start()
     Set<RaftConfig.Fault> faults = Set.of();           // set before start(); TESTING ONLY
     int snapshotEvery;                                 // set before start(); 0 = snapshots off
+    boolean membership;                                // set before start(): servers may be added and removed
+    final int initial;                                 // the first this many servers start the group; the rest can join later
 
     TestCluster(int n) throws IOException {
         this(n, null, null, false);
@@ -47,8 +49,19 @@ final class TestCluster implements AutoCloseable {
         this(n, peerSecret, clientSecret, fsync, true);
     }
 
+    /** {@code capacity} servers have ports and a directory; only the first {@code initial} start the group. */
+    TestCluster(int capacity, int initial) throws IOException {
+        this(capacity, initial, null, null, false, true);
+    }
+
     TestCluster(int n, byte[] peerSecret, byte[] clientSecret, boolean fsync, boolean checkQuorum)
             throws IOException {
+        this(n, n, peerSecret, clientSecret, fsync, checkQuorum);
+    }
+
+    TestCluster(int n, int initial, byte[] peerSecret, byte[] clientSecret, boolean fsync, boolean checkQuorum)
+            throws IOException {
+        this.initial = initial;
         this.checkQuorum = checkQuorum;
         this.root = Files.createTempDirectory("raft-cluster");
         this.servers = new ReplicatedServer[n];
@@ -79,19 +92,36 @@ final class TestCluster implements AutoCloseable {
     }
 
     ReplicatedServer.Config config(int i) {
-        return ReplicatedServer.Config.of(i, members, root.resolve("node" + i))
+        Map<Integer, ReplicatedServer.Member> mine = new HashMap<>();
+        for (int j = 0; j < initial; j++) {
+            mine.put(j, members.get(j));
+        }
+        mine.put(i, members.get(i)); // a server that joins later is started knowing the original servers and itself
+        return ReplicatedServer.Config.of(i, mine, root.resolve("node" + i))
                 .withSecrets(peerSecret, clientSecret)
                 .withTiming(new RaftConfig(20, 40, 4, 64, checkQuorum, faults, snapshotEvery, snapshotChunkBytes).withPreVote(preVote), 5)
                 .withFsync(fsync);
     }
 
     void start(int i) throws IOException {
+        start(i, false);
+    }
+
+    /** Starts server i as a NEW server of the running group (it does nothing until a leader adds it). */
+    void startJoiner(int i) throws IOException {
+        start(i, true);
+    }
+
+    private void start(int i, boolean joining) throws IOException {
         // The ports were picked from the operating system's ephemeral range. While a server is down, another
         // connection of this test (a peer dialling it, a client) can be handed its port as a source port, and a restart
         // then fails to bind for a moment. Retrying with a fresh server object is enough; real deployments use fixed ports.
         java.net.BindException last = null;
         for (int attempt = 0; attempt < 50; attempt++) {
             ReplicatedServer s = new ReplicatedServer(config(i)).setMaxBatch(maxBatch).setReadMode(readMode);
+            if (membership) {
+                s.enableMembership(joining);
+            }
             javax.net.ssl.SSLContext serverTls = tlsByNode.getOrDefault(i, tls);
             if (serverTls != null) {
                 s.setTls(serverTls);
@@ -115,7 +145,7 @@ final class TestCluster implements AutoCloseable {
     }
 
     void startAll() throws IOException {
-        for (int i = 0; i < servers.length; i++) {
+        for (int i = 0; i < initial; i++) {
             start(i);
         }
     }

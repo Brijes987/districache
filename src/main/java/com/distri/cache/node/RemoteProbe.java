@@ -24,6 +24,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * bench  [--clients N] [--seconds S] [--op set|get]   closed-loop load, prints ops/second and latency percentiles
  * transfer --to ID           ask the leader to hand leadership to the server with that id (admin; prints the leader before and
  *                             after, as seen by a write)
+ * members                    print the voters (and any learner) as the server asked sees them
+ * add-server --id ID --address host:peerPort:clientPort   ask the leader to add a server that is already running with
+ *                             --join; waits until it votes and prints how long that took (docs/MEMBERSHIP.md)
+ * remove-server --id ID       ask the leader to remove a server; waits until it is no longer a voter and prints how long
  * watch  [--seconds S] [--rate R]   one writer sends R numbered writes per second (default 20) for S seconds (default 60);
  *                             every slow or failed write is printed as it happens, so you can kill or cut off the leader
  *                             by hand while it runs. At the end it reads back every ACKNOWLEDGED write and reports the
@@ -53,6 +57,8 @@ public final class RemoteProbe {
         int rate = 20;
         String op = "set";
         int to = -1;
+        int serverId = -1;
+        String address = null;
         try {
             for (int i = 1; i < args.length; i++) {
                 switch (args[i]) {
@@ -74,6 +80,8 @@ public final class RemoteProbe {
                     case "--rate" -> rate = Integer.parseInt(args[++i]);
                     case "--op" -> op = args[++i];
                     case "--to" -> to = Integer.parseInt(args[++i]);
+                    case "--id" -> serverId = Integer.parseInt(args[++i]);
+                    case "--address" -> address = args[++i];
                     default -> throw new IllegalArgumentException("unknown option " + args[i]);
                 }
             }
@@ -81,7 +89,9 @@ public final class RemoteProbe {
             System.err.println(e.getMessage());
             usage();
         }
-        if (servers.isEmpty() || !Arrays.asList("smoke", "bench", "watch", "transfer").contains(mode) || (mode.equals("transfer") && to < 0)
+        if (servers.isEmpty() || !Arrays.asList("smoke", "bench", "watch", "transfer", "members", "add-server", "remove-server").contains(mode)
+                || (mode.equals("transfer") && to < 0) || (mode.equals("add-server") && (serverId < 0 || address == null))
+                || (mode.equals("remove-server") && serverId < 0)
                 || !(op.equals("set") || op.equals("get")) || clients < 1 || rate < 1) {
             usage();
         }
@@ -112,6 +122,9 @@ public final class RemoteProbe {
         switch (mode) {
             case "smoke" -> smoke(resolved, secret, tls);
             case "transfer" -> transfer(resolved, secret, tls, to);
+            case "members" -> printMembers(resolved, secret, tls);
+            case "add-server" -> changeMembership(resolved, secret, tls, true, serverId, address);
+            case "remove-server" -> changeMembership(resolved, secret, tls, false, serverId, null);
             case "bench" -> bench(resolved, secret, tls, clients, seconds < 0 ? 10 : seconds, op);
             default -> watch(resolved, secret, tls, seconds < 0 ? 60 : seconds, rate);
         }
@@ -119,8 +132,8 @@ public final class RemoteProbe {
     }
 
     private static void usage() {
-        System.err.println("usage: RemoteProbe smoke|bench|watch|transfer --servers h:p,h:p,h:p [--client-secret-file F]"
-                + " [--tls-truststore F --tls-truststore-password-file F] [--clients N] [--seconds S] [--rate R] [--op set|get] [--to ID]");
+        System.err.println("usage: RemoteProbe smoke|bench|watch|transfer|members|add-server|remove-server --servers h:p,h:p,h:p [--client-secret-file F]"
+                + " [--tls-truststore F --tls-truststore-password-file F] [--clients N] [--seconds S] [--rate R] [--op set|get] [--to ID] [--id ID] [--address host:peerPort:clientPort]");
         System.exit(2);
     }
 
@@ -153,6 +166,56 @@ public final class RemoteProbe {
             }
             System.out.printf("leader before: %s, after: %s (%.0f ms until a write was answered by a different server)%n",
                     before, after, (System.nanoTime() - t0) / 1e6);
+        }
+    }
+
+    private static void printMembers(List<InetSocketAddress> servers, byte[] secret, javax.net.ssl.SSLContext tls)
+            throws IOException {
+        try (ReplicatedClient c = client(servers, secret, tls, 20_000)) {
+            ReplicatedClient.Members m = c.members();
+            m.voters().forEach((id, v) -> System.out.println("voter " + id + " at " + v.host() + ":" + v.peerPort() + " (clients on "
+                    + v.clientPort() + ")"));
+            System.out.println("learners: " + m.learners() + ", change in progress: " + m.changePending());
+        }
+    }
+
+    private static void changeMembership(List<InetSocketAddress> servers, byte[] secret, javax.net.ssl.SSLContext tls,
+            boolean add, int id, String address) throws IOException {
+        try (ReplicatedClient c = client(servers, secret, tls, 30_000)) {
+            long t0 = System.nanoTime();
+            boolean started;
+            if (add) {
+                String[] parts = address.split(":");
+                if (parts.length != 3) {
+                    throw new IOException("--address must be host:peerPort:clientPort");
+                }
+                started = c.addServer(id, parts[0], Integer.parseInt(parts[1]), Integer.parseInt(parts[2]));
+            } else {
+                started = c.removeServer(id);
+            }
+            if (!started) {
+                System.out.println(add ? "server " + id + " already votes" : "server " + id + " is not a voter");
+                return;
+            }
+            System.out.println((add ? "adding" : "removing") + " server " + id + " started; waiting for the change to commit");
+            for (int i = 0; i < 1_200; i++) {
+                try {
+                    ReplicatedClient.Members m = c.members();
+                    if (m.voters().containsKey(id) == add && !m.changePending()) {
+                        System.out.printf("done after %.0f ms; voters now %s%n", (System.nanoTime() - t0) / 1e6, m.voters().keySet());
+                        return;
+                    }
+                } catch (ReplicatedClientException e) {
+                    // the server asked may be the one removed, or restarting: ask another
+                }
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+            System.out.println("not finished after 60 s: look at the servers' logs and `members`");
         }
     }
 

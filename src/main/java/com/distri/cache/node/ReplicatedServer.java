@@ -36,9 +36,9 @@ import java.util.concurrent.TimeoutException;
  * also go through the log (linearizable, but each read costs a log round trip). A server that is not the leader answers
  * {@code NOT_LEADER} with the leader's address when it knows it.
  *
- * <p>Limits: the group is fixed at start (no membership changes); the log is never compacted, so disk use and restart
- * time grow with the number of writes; the client port has no encryption and authenticates only if a client secret is
- * configured; peer links are authenticated by a shared secret if configured but are not encrypted.
+ * <p>The group is fixed unless {@link #enableMembership} is called on every server: then a server can be added or removed
+ * while the group runs (docs/MEMBERSHIP.md). The client port has no encryption and authenticates only if a client secret
+ * is configured; peer links are authenticated by a shared secret if configured but are not encrypted.
  */
 public final class ReplicatedServer implements AutoCloseable {
 
@@ -105,6 +105,9 @@ public final class ReplicatedServer implements AutoCloseable {
     private int maxBatch = DEFAULT_MAX_BATCH;
     private ReplicatedCache.ReadMode readMode = ReplicatedCache.ReadMode.LOG;
     private javax.net.ssl.SSLContext tls; // null: plain TCP on both ports
+    private boolean membership;
+    private boolean joining;
+    private volatile Map<Integer, Member> known = Map.of(); // everyone this server can reach, itself included
 
     public ReplicatedServer(Config config) {
         this.config = config;
@@ -160,6 +163,75 @@ public final class ReplicatedServer implements AutoCloseable {
         return this;
     }
 
+    /**
+     * Allows servers to be added to and removed from the running group (see docs/MEMBERSHIP.md). Give every server of the
+     * group the same setting. Call before {@link #start()}.
+     *
+     * @param joining true for a server that is NEW to a running group: {@code Config.members} is then only the addresses of
+     *     some existing servers (to be reached until this one has learnt the group from its leader) plus this server; it
+     *     takes part in nothing until a leader adds it. Use false for the servers that start the group, and for any server
+     *     restarted later: a restarted server reads the membership from its own disk.
+     */
+    public synchronized ReplicatedServer enableMembership(boolean joining) {
+        if (runtime != null) {
+            throw new IllegalStateException("call enableMembership before start()");
+        }
+        this.membership = true;
+        this.joining = joining;
+        return this;
+    }
+
+    /** The text the membership entries keep for a server: how to reach it. */
+    static String encodeMember(Member m) {
+        return m.host() + ":" + m.peerPort() + ":" + m.clientPort();
+    }
+
+    /** Inverse of {@link #encodeMember}; null if the text is not "host:peerPort:clientPort". */
+    static Member decodeMember(String text) {
+        int last = text.lastIndexOf(':');
+        int middle = last <= 0 ? -1 : text.lastIndexOf(':', last - 1);
+        if (middle <= 0) {
+            return null;
+        }
+        try {
+            int peerPort = Integer.parseInt(text.substring(middle + 1, last));
+            int clientPort = Integer.parseInt(text.substring(last + 1));
+            if (peerPort < 1 || peerPort > 65535 || clientPort < 1 || clientPort > 65535 || peerPort == clientPort) {
+                return null;
+            }
+            return new Member(text.substring(0, middle), peerPort, clientPort);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** Runs on the Raft thread (and once while the node is built): the servers this one must reach changed. */
+    private void peersChanged(Map<Integer, String> peers) {
+        Member self = config.members().get(config.id());
+        Map<Integer, Member> others = new HashMap<>();
+        for (Map.Entry<Integer, String> e : peers.entrySet()) {
+            Member m = decodeMember(e.getValue());
+            if (m != null) {
+                others.put(e.getKey(), m);
+            }
+        }
+        if (others.isEmpty() && joining) {
+            for (Map.Entry<Integer, Member> e : config.members().entrySet()) {
+                if (e.getKey() != config.id()) {
+                    others.put(e.getKey(), e.getValue()); // not told anything yet: the servers it was started with
+                }
+            }
+        }
+        Map<Integer, Member> view = new HashMap<>(others);
+        view.put(config.id(), self);
+        known = Map.copyOf(view);
+        Map<Integer, InetSocketAddress> addresses = new HashMap<>();
+        for (Map.Entry<Integer, Member> e : others.entrySet()) {
+            addresses.put(e.getKey(), new InetSocketAddress(e.getValue().host(), e.getValue().peerPort()));
+        }
+        transport.setPeers(addresses);
+    }
+
     public void start() throws IOException {
         Member self = config.members().get(config.id());
         storage = new FileRaftStorage(config.dataDir(), config.fsync());
@@ -175,8 +247,22 @@ public final class ReplicatedServer implements AutoCloseable {
             cache = new ReplicatedCache(config.cacheCapacity(), 10_000, System::currentTimeMillis);
             transport = new PeerTransport(config.id(), peerAddresses, config.peerSecret(),
                     (from, message) -> runtime.deliver(from, message), tls);
-            RaftNode node = new RaftNode(config.id(), peerIds, storage, transport, cache, config.raft(),
-                    new Random(System.nanoTime() ^ config.id()));
+            known = Map.copyOf(config.members());
+            RaftNode node;
+            if (membership) {
+                Map<Integer, String> initial = new HashMap<>();
+                if (!joining) {
+                    for (Map.Entry<Integer, Member> e : config.members().entrySet()) {
+                        initial.put(e.getKey(), encodeMember(e.getValue()));
+                    }
+                }
+                node = new RaftNode(config.id(), new com.distri.cache.raft.Membership.Config(initial), storage, transport,
+                        cache, config.raft().withMembership(true), new Random(System.nanoTime() ^ config.id()));
+                node.setMembershipListener(this::peersChanged);
+            } else {
+                node = new RaftNode(config.id(), peerIds, storage, transport, cache, config.raft(),
+                        new Random(System.nanoTime() ^ config.id()));
+            }
             cache.attach(node);
             cache.setReadMode(readMode);
             runtime = new NodeRuntime(node, cache, config.tickMillis(), maxBatch, this::close);
@@ -333,6 +419,9 @@ public final class ReplicatedServer implements AutoCloseable {
                 case ClientProtocol.SET -> cache.set(r.clientId(), r.seq(), r.key(), r.value(), r.ttlMillis());
                 case ClientProtocol.DEL -> cache.delete(r.clientId(), r.seq(), r.key());
                 case ClientProtocol.TRANSFER -> transfer(r.key());
+                case ClientProtocol.ADD_SERVER -> addServer(r.key(), r.value());
+                case ClientProtocol.REMOVE_SERVER -> removeServer(r.key());
+                case ClientProtocol.MEMBERS -> members();
                 default -> cache.get(r.clientId(), r.seq(), r.key());
             });
             ReplicatedCache.Reply reply = future.get(config.requestTimeoutMillis(), TimeUnit.MILLISECONDS);
@@ -349,6 +438,9 @@ public final class ReplicatedServer implements AutoCloseable {
             return new ClientProtocol.Response(ClientProtocol.UNKNOWN, false, "", "", "");
         } catch (ExecutionException e) {
             Throwable cause = e.getCause() == null ? e : e.getCause();
+            if (cause instanceof BusyException) {
+                return new ClientProtocol.Response(ClientProtocol.BUSY, false, "", "", String.valueOf(cause.getMessage()));
+            }
             return new ClientProtocol.Response(ClientProtocol.ERROR, false, "", "", String.valueOf(cause.getMessage()));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -377,8 +469,105 @@ public final class ReplicatedServer implements AutoCloseable {
         };
     }
 
+    /** A membership change that cannot start yet but can be retried. */
+    private static final class BusyException extends RuntimeException {
+        BusyException(String message) {
+            super(message, null, false, false);
+        }
+    }
+
+    private static int parseServerId(String text) {
+        try {
+            return Integer.parseInt(text.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("not a server id: " + text);
+        }
+    }
+
+    private CompletableFuture<ReplicatedCache.Reply> ok(boolean found, String value) {
+        return CompletableFuture.completedFuture(new ReplicatedCache.Reply(ReplicatedCache.Kind.OK, found, value, -1));
+    }
+
+    private CompletableFuture<ReplicatedCache.Reply> refuse(RaftNode.ChangeResult result, int serverId) {
+        return switch (result) {
+            case NOT_LEADER -> CompletableFuture.completedFuture(new ReplicatedCache.Reply(
+                    ReplicatedCache.Kind.NOT_LEADER, false, null, runtime.raftNodeForServer().leaderId()));
+            case BUSY -> CompletableFuture.failedFuture(new BusyException(
+                    "a membership change is already in progress, or this leader has not yet committed an entry of its own term"));
+            case DISABLED -> CompletableFuture.failedFuture(new IllegalArgumentException(
+                    "membership changes are not enabled on this server (start every server with --membership)"));
+            case LAST_MEMBER -> CompletableFuture.failedFuture(new IllegalArgumentException(
+                    "server " + serverId + " is the only member; removing it would leave a group nobody could lead"));
+            default -> CompletableFuture.failedFuture(new IllegalStateException("unexpected result " + result));
+        };
+    }
+
+    /** Runs on the Raft thread. OK found=true: the addition started (the server is caught up first, then made a voter); found=false: already a voter. */
+    private CompletableFuture<ReplicatedCache.Reply> addServer(String idText, String addressText) {
+        int id = parseServerId(idText);
+        if (decodeMember(addressText) == null) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException(
+                    "bad address '" + addressText + "', expected host:peerPort:clientPort"));
+        }
+        RaftNode.ChangeResult result = runtime.raftNodeForServer().addServer(id, addressText);
+        return switch (result) {
+            case STARTED -> ok(true, null);
+            case ALREADY_MEMBER -> ok(false, null);
+            default -> refuse(result, id);
+        };
+    }
+
+    /** Runs on the Raft thread. OK found=true: the removal started; found=false: that server is not a voter. */
+    private CompletableFuture<ReplicatedCache.Reply> removeServer(String idText) {
+        int id = parseServerId(idText);
+        RaftNode.ChangeResult result = runtime.raftNodeForServer().removeServer(id);
+        return switch (result) {
+            case STARTED -> ok(true, null);
+            case NOT_A_MEMBER -> ok(false, null);
+            default -> refuse(result, id);
+        };
+    }
+
+    /** Runs on the Raft thread. Only a voter answers (any voter, not only the leader). The reply's text is "voters;learners;pending": voters as id=host:peerPort:clientPort,... */
+    private CompletableFuture<ReplicatedCache.Reply> members() {
+        RaftNode node = runtime.raftNodeForServer();
+        if (!node.isMember()) {
+            // a joiner not yet added, or a server that was removed: its view is empty or stale, so send the client elsewhere
+            return CompletableFuture.completedFuture(new ReplicatedCache.Reply(
+                    ReplicatedCache.Kind.NOT_LEADER, false, null, node.leaderId()));
+        }
+        StringBuilder voters = new StringBuilder();
+        for (Map.Entry<Integer, String> e : node.members().entrySet()) {
+            if (voters.length() > 0) {
+                voters.append(',');
+            }
+            voters.append(e.getKey()).append('=').append(e.getValue());
+        }
+        StringBuilder learners = new StringBuilder();
+        for (int id : node.learnerIds()) {
+            if (learners.length() > 0) {
+                learners.append(',');
+            }
+            learners.append(id);
+        }
+        return ok(node.isMember(), voters + ";" + learners + ";" + (node.configChangePending() ? "1" : "0"));
+    }
+
+    /** True if this server votes in the group it knows of (false for a joiner that has not been added, or a removed server). */
+    public boolean isMember() {
+        return runtime != null && runtime.isMember();
+    }
+
+    /** The voters this server knows of, by id (empty before a joiner has learnt the group). A snapshot published by the Raft thread. */
+    public java.util.Set<Integer> memberIds() {
+        return runtime == null ? java.util.Set.of() : runtime.memberIds();
+    }
+
     private String addressOf(int id) {
-        Member m = config.members().get(id);
+        Member m = known.get(id);
+        if (m == null) {
+            m = config.members().get(id);
+        }
         return m == null ? "" : m.host() + ":" + m.clientPort();
     }
 

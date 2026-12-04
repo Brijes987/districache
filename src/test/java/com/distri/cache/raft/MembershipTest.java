@@ -218,6 +218,39 @@ class MembershipTest {
         }
     }
 
+    /**
+     * Found by the real-socket test, which the simulator cannot show (its network reaches everyone): a follower that learnt of
+     * the removal at once stopped being able to send to the leader, so its reply never arrived, the removal never committed
+     * and the leader only gave up leading through its own quorum check. The layer above must be told to keep reaching a
+     * removed server for a while, and then to let go.
+     */
+    @Test
+    void aServerThatDroppedOutOfTheGroupStaysReachableForAWhileAndIsThenForgotten() {
+        for (long seed = 1; seed <= 5; seed++) {
+            SimCluster cluster = start(3, 3, seed, cfg(false));
+            int old = cluster.leader();
+            java.util.Map<Integer, java.util.Map<Integer, String>> told = new java.util.HashMap<>();
+            for (int i = 0; i < 3; i++) {
+                int node = i;
+                cluster.node(i).setMembershipListener(peers -> told.put(node, peers));
+            }
+            commit(cluster, old, "a");
+            assertEquals(RaftNode.ChangeResult.STARTED, cluster.removeServer(old, old));
+            assertTrue(cluster.runUntil(() -> cluster.leader() != -1 && cluster.leader() != old, 100));
+            for (int i = 0; i < 3; i++) {
+                if (i != old) {
+                    assertTrue(told.get(i).containsKey(old), "seed " + seed + ": server " + i + " must still be able to answer the removed leader: " + told.get(i));
+                }
+            }
+            cluster.run(RaftConfig.defaults().electionTimeoutMaxTicks() * 4);
+            for (int i = 0; i < 3; i++) {
+                if (i != old) {
+                    assertFalse(told.get(i).containsKey(old), "seed " + seed + ": server " + i + " must let go of it after a while: " + told.get(i));
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- one change at a time
 
     @Test
