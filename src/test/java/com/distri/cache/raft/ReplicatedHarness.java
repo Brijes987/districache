@@ -46,13 +46,19 @@ final class ReplicatedHarness implements SimCluster.NodeFactory {
     /** @param snapshotDelaySteps see {@link SimCluster}: negative keeps snapshots on the node's thread */
     ReplicatedHarness(int n, long seed, RaftConfig config, Path storageDir, boolean batching,
             ReplicatedCache.ReadMode readMode, int snapshotDelaySteps) {
+        this(n, n, seed, config, storageDir, batching, readMode, snapshotDelaySteps);
+    }
+
+    /** @param initialCount servers 0 to initialCount-1 start as the first membership; the other slots can be added later */
+    ReplicatedHarness(int n, int initialCount, long seed, RaftConfig config, Path storageDir, boolean batching,
+            ReplicatedCache.ReadMode readMode, int snapshotDelaySteps) {
         this.readMode = readMode;
         this.batching = batching;
         this.storageDir = storageDir;
         this.tornTails = new Random(seed * 17 + 3);
         this.files = new FileRaftStorage[n];
         this.caches = new ReplicatedCache[n];
-        this.cluster = new SimCluster(n, seed, config, this, snapshotDelaySteps);
+        this.cluster = new SimCluster(n, initialCount, seed, config, this, snapshotDelaySteps);
     }
 
     @Override
@@ -218,7 +224,7 @@ final class ReplicatedHarness implements SimCluster.NodeFactory {
         if (l.commitIndex() < l.lastLogIndex()) {
             return false; // the leader's own no-op (or a recent entry) is not committed yet
         }
-        for (int i = 0; i < caches.length; i++) {
+        for (int i : l.members().keySet()) { // the voters; a server that was removed is no longer kept up to date
             if (cluster.isUp(i) && cluster.node(i).lastApplied() != l.commitIndex()) {
                 return false;
             }

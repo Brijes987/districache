@@ -21,10 +21,21 @@ import java.util.Set;
  *     vote for it, without changing anything; a node that cannot reach a majority (it is cut off, or a leader is alive)
  *     therefore never raises its term and cannot disrupt a healthy cluster when it comes back. Every node of a cluster
  *     must use the same setting.
+ * @param membership allow servers to be added to and removed from a running group ({@link RaftNode#addServer},
+ *     {@link RaftNode#removeServer}). Off by default: then the group is fixed and behaviour is exactly as before. Every
+ *     node of a cluster must use the same setting. Snapshots then carry the membership in force at their index.
  */
 public record RaftConfig(int electionTimeoutMinTicks, int electionTimeoutMaxTicks, int heartbeatTicks,
         int maxEntriesPerMessage, boolean checkQuorum, Set<Fault> faults, int snapshotEvery, int snapshotChunkBytes,
-        boolean preVote) {
+        boolean preVote, boolean membership) {
+
+    /** Without membership changes. */
+    public RaftConfig(int electionTimeoutMinTicks, int electionTimeoutMaxTicks, int heartbeatTicks,
+            int maxEntriesPerMessage, boolean checkQuorum, Set<Fault> faults, int snapshotEvery,
+            int snapshotChunkBytes, boolean preVote) {
+        this(electionTimeoutMinTicks, electionTimeoutMaxTicks, heartbeatTicks, maxEntriesPerMessage, checkQuorum,
+                faults, snapshotEvery, snapshotChunkBytes, preVote, false);
+    }
 
     /** Without pre-vote. */
     public RaftConfig(int electionTimeoutMinTicks, int electionTimeoutMaxTicks, int heartbeatTicks,
@@ -82,7 +93,13 @@ public record RaftConfig(int electionTimeoutMinTicks, int electionTimeoutMaxTick
         /** A leader transferring leadership keeps accepting new writes, so the target's log may never catch up. */
         TRANSFER_KEEP_ACCEPTING,
         /** A follower starts an election on any TimeoutNow, even one from a server that is not its leader or from an old term. */
-        TIMEOUT_NOW_FROM_ANYONE
+        TIMEOUT_NOW_FROM_ANYONE,
+        /** A leader starts a membership change while an earlier one is not yet committed. */
+        MEMBERSHIP_ALLOW_CONCURRENT_CHANGES,
+        /** A server answers vote requests from servers that are not in its membership (a removed server can then depose the leader). */
+        MEMBERSHIP_NO_NONMEMBER_FILTER,
+        /** A new server is made a voter at once instead of first catching up as a non-voting learner. */
+        MEMBERSHIP_SKIP_LEARNER_CATCHUP
     }
 
     public RaftConfig {
@@ -112,29 +129,35 @@ public record RaftConfig(int electionTimeoutMinTicks, int electionTimeoutMaxTick
         Set<Fault> set = EnumSet.noneOf(Fault.class);
         set.addAll(java.util.Arrays.asList(faults));
         return new RaftConfig(electionTimeoutMinTicks, electionTimeoutMaxTicks, heartbeatTicks, maxEntriesPerMessage,
-                checkQuorum, set, snapshotEvery, snapshotChunkBytes, preVote);
+                checkQuorum, set, snapshotEvery, snapshotChunkBytes, preVote, membership);
     }
 
     public RaftConfig withCheckQuorum(boolean value) {
         return new RaftConfig(electionTimeoutMinTicks, electionTimeoutMaxTicks, heartbeatTicks, maxEntriesPerMessage,
-                value, faults, snapshotEvery, snapshotChunkBytes, preVote);
+                value, faults, snapshotEvery, snapshotChunkBytes, preVote, membership);
     }
 
     /** Snapshot after every {@code entries} applied entries (0 = never). */
     public RaftConfig withSnapshotEvery(int entries) {
         return new RaftConfig(electionTimeoutMinTicks, electionTimeoutMaxTicks, heartbeatTicks, maxEntriesPerMessage,
-                checkQuorum, faults, entries, snapshotChunkBytes, preVote);
+                checkQuorum, faults, entries, snapshotChunkBytes, preVote, membership);
     }
 
     /** Send snapshots in chunks of at most {@code bytes}. */
     public RaftConfig withSnapshotChunkBytes(int bytes) {
         return new RaftConfig(electionTimeoutMinTicks, electionTimeoutMaxTicks, heartbeatTicks, maxEntriesPerMessage,
-                checkQuorum, faults, snapshotEvery, bytes, preVote);
+                checkQuorum, faults, snapshotEvery, bytes, preVote, membership);
     }
 
     /** Turn pre-vote on or off (see {@link #preVote()}). */
     public RaftConfig withPreVote(boolean value) {
         return new RaftConfig(electionTimeoutMinTicks, electionTimeoutMaxTicks, heartbeatTicks, maxEntriesPerMessage,
-                checkQuorum, faults, snapshotEvery, snapshotChunkBytes, value);
+                checkQuorum, faults, snapshotEvery, snapshotChunkBytes, value, membership);
+    }
+
+    /** Turn membership changes on or off (see {@link #membership()}). */
+    public RaftConfig withMembership(boolean value) {
+        return new RaftConfig(electionTimeoutMinTicks, electionTimeoutMaxTicks, heartbeatTicks, maxEntriesPerMessage,
+                checkQuorum, faults, snapshotEvery, snapshotChunkBytes, preVote, value);
     }
 }

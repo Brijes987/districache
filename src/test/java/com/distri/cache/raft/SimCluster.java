@@ -100,7 +100,10 @@ final class SimCluster {
         }
     }
 
+    /** Number of server slots (ids 0..n-1). Servers beyond {@link #initialCount} are started later, as joiners. */
     final int n;
+    private final int initialCount;
+    private final boolean[] exists;
     final long seed;
     final RaftConfig config;
     final Random random;                // network and chaos randomness (separate from the nodes' timers)
@@ -125,6 +128,7 @@ final class SimCluster {
     private final Map<Long, LogEntry> committed = new HashMap<>();
     private final Map<Long, Long> committedInTerm = new HashMap<>();
     private final long[] checkedCommit;
+    private final boolean[] wasLeader; // was this node a leader when it was last observed
     private final long[] lastTerm;
     private final long[] lastCommitIndex;
     private final List<List<LogEntry>> leaderPrefix;
@@ -160,6 +164,17 @@ final class SimCluster {
      *     node goes on; a crash loses whatever was in progress.
      */
     SimCluster(int n, long seed, RaftConfig config, NodeFactory factory, int snapshotDelaySteps) {
+        this(n, n, seed, config, factory, snapshotDelaySteps);
+    }
+
+    /**
+     * @param n number of server slots (ids 0 to n-1)
+     * @param initialCount servers 0 to initialCount-1 start now and form the first membership; the others can be started
+     *     later with {@link #startJoiner} and added by a leader
+     */
+    SimCluster(int n, int initialCount, long seed, RaftConfig config, NodeFactory factory, int snapshotDelaySteps) {
+        this.initialCount = initialCount;
+        this.exists = new boolean[n];
         this.factory = factory;
         this.snapshotDelaySteps = snapshotDelaySteps;
         this.snapshotRandom = new Random(seed * 7919 + 13);
@@ -175,6 +190,7 @@ final class SimCluster {
         this.machines = new RecordingStateMachine[n];
         this.cut = new boolean[n][n];
         this.checkedCommit = new long[n];
+        this.wasLeader = new boolean[n];
         this.lastTerm = new long[n];
         this.lastCommitIndex = new long[n];
         this.leaderPrefix = new ArrayList<>();
@@ -183,26 +199,29 @@ final class SimCluster {
         for (int i = 0; i < n; i++) {
             storages[i] = new AuditStorage(new InMemoryRaftStorage());
             leaderPrefix.add(null);
-            start(i);
+            if (i < initialCount) {
+                start(i);
+            }
         }
     }
 
     // ------------------------------------------------------------------ nodes
 
     private void start(int i) {
-        List<Integer> peers = new ArrayList<>();
-        for (int p = 0; p < n; p++) {
-            if (p != i) {
-                peers.add(p);
+        exists[i] = true;
+        java.util.Map<Integer, String> initial = new HashMap<>();
+        if (i < initialCount) {
+            for (int p = 0; p < initialCount; p++) {
+                initial.put(p, "");
             }
-        }
+        } // else: a joiner starts with an empty membership and learns the real one from the leader
         RaftStorage opened = factory == null ? null : factory.openStorage(i);
         if (opened != null) {
             storages[i] = new AuditStorage(opened);
         }
         machines[i] = new RecordingStateMachine(factory == null ? null : factory.create(i));
-        nodes[i] = new RaftNode(i, peers, storages[i], (to, message) -> send(i, to, message), machines[i], config,
-                new Random(random.nextLong()));
+        nodes[i] = new RaftNode(i, new Membership.Config(initial), storages[i], (to, message) -> send(i, to, message),
+                machines[i], config, new Random(random.nextLong()));
         if (snapshotDelaySteps >= 0) {
             snapshotJobs.get(i).clear();
             nodes[i].setSnapshotWorker((work, done) -> snapshotJobs.get(i).add(
@@ -227,8 +246,21 @@ final class SimCluster {
         }
     }
 
+    /** Starts server {@code i} (one of the slots beyond the initial members) with an empty log, as a joiner. */
+    void startJoiner(int i) {
+        if (i < initialCount || exists[i]) {
+            throw new IllegalStateException("server " + i + " already exists");
+        }
+        event("start joiner " + i);
+        start(i);
+    }
+
+    boolean exists(int i) {
+        return exists[i];
+    }
+
     void restart(int i) {
-        if (nodes[i] == null) {
+        if (nodes[i] == null && exists[i]) {
             event("restart " + i);
             start(i);
         }
@@ -247,6 +279,9 @@ final class SimCluster {
     }
 
     List<Applied> applied(int i) {
+        if (machines[i] == null) {
+            return List.of(); // a slot that never started
+        }
         return machines[i].applied;
     }
 
@@ -307,6 +342,37 @@ final class SimCluster {
         if (r == RaftNode.TransferResult.STARTED) {
             transfersStarted++;
             event("transfer leadership " + i + " -> " + target);
+        }
+        return r;
+    }
+
+    /** How many membership changes a test asked a leader for and it accepted. */
+    int membershipChangesStarted;
+
+    /** Asks node {@code leader} to add server {@code newId}. */
+    RaftNode.ChangeResult addServer(int leader, int newId) {
+        if (nodes[leader] == null) {
+            return RaftNode.ChangeResult.NOT_LEADER;
+        }
+        RaftNode.ChangeResult r = nodes[leader].addServer(newId, "s" + newId);
+        observe(leader);
+        if (r == RaftNode.ChangeResult.STARTED) {
+            membershipChangesStarted++;
+            event("add server " + newId + " via " + leader);
+        }
+        return r;
+    }
+
+    /** Asks node {@code leader} to remove server {@code oldId}. */
+    RaftNode.ChangeResult removeServer(int leader, int oldId) {
+        if (nodes[leader] == null) {
+            return RaftNode.ChangeResult.NOT_LEADER;
+        }
+        RaftNode.ChangeResult r = nodes[leader].removeServer(oldId);
+        observe(leader);
+        if (r == RaftNode.ChangeResult.STARTED) {
+            membershipChangesStarted++;
+            event("remove server " + oldId + " via " + leader);
         }
         return r;
     }
@@ -429,6 +495,25 @@ final class SimCluster {
         }
     }
 
+    /** One line per server: what state it is in. For failure messages. */
+    String describeNodes() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i++) {
+            RaftNode node = nodes[i];
+            sb.append("\n    node ").append(i).append(": ");
+            if (node == null) {
+                sb.append(exists[i] ? "DOWN" : "never started");
+                continue;
+            }
+            sb.append(node.role()).append(" term=").append(node.term()).append(" leader=").append(node.leaderId())
+                    .append(" commit=").append(node.commitIndex()).append(" applied=").append(node.lastApplied())
+                    .append(" last=").append(node.lastLogIndex()).append(" members=").append(node.members().keySet())
+                    .append(node.configChangePending() ? " (change pending)" : "")
+                    .append(node.learnerIds().isEmpty() ? "" : " learners=" + node.learnerIds());
+        }
+        return sb.toString();
+    }
+
     AssertionError violation(String what) {
         return new AssertionError("RAFT SAFETY VIOLATION: " + what + "\n  seed=" + seed + " n=" + n + " step=" + now
                 + "\n  recent events:\n    " + String.join("\n    ", events));
@@ -447,6 +532,7 @@ final class SimCluster {
         lastTerm[i] = term;
         RaftNode node = nodes[i];
         if (node == null) {
+            wasLeader[i] = false;
             return;
         }
         if (node.commitIndex() < lastCommitIndex[i]) {
@@ -476,7 +562,8 @@ final class SimCluster {
                 committed.put(idx, entry);
                 // Only a leader's own call can commit an entry for the first time, so this node's term is the
                 // term the entry was committed in.
-                if (node.role() != RaftNode.Role.LEADER) {
+                // (a leader that removes itself commits that entry and steps down inside the same call)
+                if (node.role() != RaftNode.Role.LEADER && !wasLeader[i]) {
                     throw violation("entry " + idx + " first seen committed on non-leader " + i);
                 }
                 committedInTerm.put(idx, node.term());
@@ -486,6 +573,7 @@ final class SimCluster {
             }
         }
         checkedCommit[i] = Math.max(checkedCommit[i], node.commitIndex());
+        wasLeader[i] = node.role() == RaftNode.Role.LEADER;
 
         // applied commands are committed ones, and every node applies the same command at an index
         RecordingStateMachine sm = machines[i];

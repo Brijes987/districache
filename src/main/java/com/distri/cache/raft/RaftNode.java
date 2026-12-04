@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * One server of a Raft group: leader election, log replication and commit, as in "In Search of an Understandable
@@ -55,8 +56,9 @@ public final class RaftNode {
     private record PendingRead(Object token, long round, long index) {}
 
     private final int id;
-    private final List<Integer> peers;
-    private final int majority;
+    /** The other voting servers of the membership in force (the latest in the log, committed or not). Changes only with {@link #refreshConfig}. */
+    private List<Integer> peers;
+    private int majority;
     private final RaftStorage storage;
     private final Transport transport;
     private final StateMachine stateMachine;
@@ -152,6 +154,15 @@ public final class RaftNode {
     private boolean timeoutNowSent;
     private long transfersStarted;
     private long timeoutNowReceived;
+    // ---- membership (see addServer / removeServer); all of it is inert unless config.membership()
+    private final boolean membershipEnabled;
+    private Membership.Config baseConfig;                                       // membership as of the snapshot (or the bootstrap list)
+    private final TreeMap<Long, Membership.Config> configLog = new TreeMap<>();  // membership entries in the log after the snapshot
+    private Membership.Config active;                                           // the latest of those, else baseConfig
+    private final Map<Integer, Learner> learners = new HashMap<>();             // leader only: servers being caught up before they vote
+    private final Map<Integer, Removed> removedPending = new HashMap<>();       // leader only: removed servers still being told so
+    private MembershipListener membershipListener;
+    private long membershipChanges;
     private ReadListener readListener;
     private long readRound;                              // number of the latest read started by this leader
     private long termStartIndex;                         // index of this leader's first entry (its no-op)
@@ -165,12 +176,31 @@ public final class RaftNode {
      */
     public RaftNode(int id, List<Integer> peers, RaftStorage storage, Transport transport, StateMachine stateMachine,
             RaftConfig config, Random random) {
+        this(id, bootstrapConfig(id, peers), storage, transport, stateMachine, config, random);
+    }
+
+    private static Membership.Config bootstrapConfig(int id, List<Integer> peers) {
         if (peers.contains(id)) {
             throw new IllegalArgumentException("peers must not contain this node's own id");
         }
+        Map<Integer, String> members = new HashMap<>();
+        members.put(id, "");
+        for (int peer : peers) {
+            members.put(peer, "");
+        }
+        return new Membership.Config(members);
+    }
+
+    /**
+     * @param initial the voting servers when this node first starts, itself included. An empty configuration starts the node
+     *     as a <b>joiner</b>: it votes for nobody and never campaigns until a leader replicates to it a membership that
+     *     includes it (see {@link #addServer}). After a restart the membership in the snapshot and the log wins over this.
+     */
+    public RaftNode(int id, Membership.Config initial, RaftStorage storage, Transport transport,
+            StateMachine stateMachine, RaftConfig config, Random random) {
         this.id = id;
-        this.peers = List.copyOf(peers);
-        this.majority = (this.peers.size() + 1) / 2 + 1;
+        this.membershipEnabled = config.membership();
+        this.baseConfig = initial;
         this.storage = storage;
         this.transport = transport;
         this.stateMachine = stateMachine;
@@ -180,10 +210,17 @@ public final class RaftNode {
         this.votedFor = storage.votedFor();
         RaftStorage.Snapshot snapshot = storage.snapshot();
         if (snapshot != null) {
-            stateMachine.restore(snapshot.state()); // the log before this point is gone; the snapshot is the state
+            byte[] state = snapshot.state();
+            Membership.Unwrapped wrapped = Membership.unwrapSnapshot(state);
+            if (wrapped != null) {
+                baseConfig = wrapped.config();
+                state = wrapped.state();
+            }
+            stateMachine.restore(state); // the log before this point is gone; the snapshot is the state
             commitIndex = snapshot.index();
             lastApplied = snapshot.index();
         }
+        rebuildConfigFromLog();
         resetElectionTimer();
     }
 
@@ -331,10 +368,19 @@ public final class RaftNode {
             if (transferTarget != -1 && ticks - transferStartedAt >= config.electionTimeoutMaxTicks()) {
                 transferTarget = -1; // the target did not take over in an election timeout: carry on as leader
             }
+            if (membershipEnabled) {
+                housekeepMembership();
+            }
             if (config.checkQuorum()) {
                 quorumElapsed++;
                 if (quorumElapsed >= config.electionTimeoutMinTicks()) {
-                    boolean hearsMajority = heardFrom.size() + 1 >= majority;
+                    int heard = 0;
+                    for (int peer : peers) {
+                        if (heardFrom.contains(peer)) {
+                            heard++;
+                        }
+                    }
+                    boolean hearsMajority = heard + selfVote() >= majority;
                     heardFrom.clear();
                     quorumElapsed = 0;
                     if (!hearsMajority) {
@@ -345,7 +391,11 @@ public final class RaftNode {
         } else {
             electionElapsed++;
             if (electionElapsed >= electionTimeout) {
-                electionTimeoutFired();
+                if (membershipEnabled && !active.contains(id)) {
+                    resetElectionTimer(); // not a voter (a joiner, or removed): never campaigns
+                } else {
+                    electionTimeoutFired();
+                }
             }
         }
     }
@@ -375,6 +425,9 @@ public final class RaftNode {
         for (byte[] command : commands) {
             if (command.length == 0) {
                 throw new IllegalArgumentException("a command cannot be empty (empty is reserved for no-op entries)");
+            }
+            if (membershipEnabled && Membership.isEntry(command)) {
+                throw new IllegalArgumentException("a command cannot start with the byte reserved for membership entries");
             }
         }
         if (role != Role.LEADER) {
@@ -436,7 +489,7 @@ public final class RaftNode {
             if (config.faults().contains(RaftConfig.Fault.READ_SKIP_LEADERSHIP_CHECK)) {
                 confirmed = true;
             } else {
-                int acks = 1;
+                int acks = selfVote();
                 for (int peer : peers) {
                     long acked = ackedRound.getOrDefault(peer, -1L);
                     boolean counts = config.faults().contains(RaftConfig.Fault.READ_COUNT_OLD_ACKS)
@@ -471,6 +524,22 @@ public final class RaftNode {
 
     /** A message from server {@code from} arrived. */
     public void receive(int from, RaftMessage message) {
+        if (membershipEnabled && !config.faults().contains(RaftConfig.Fault.MEMBERSHIP_NO_NONMEMBER_FILTER)
+                && !active.contains(from) && leaderIsAlive()) {
+            // While this node hears from a leader, a server that is not in the membership it knows (one that was removed,
+            // say, and never learnt it) must not be able to raise its term or win its vote. Without a live leader the
+            // request is judged normally: this node's own membership may be a stale or uncommitted view, and refusing
+            // everyone it does not list can leave the group with no server able to win (found by the disk chaos test).
+            if (message instanceof RaftMessage.RequestVote) {
+                transport.send(from, new RaftMessage.RequestVoteReply(currentTerm, false));
+                return;
+            }
+            if (message instanceof RaftMessage.PreVote) {
+                preVotesDenied++;
+                transport.send(from, new RaftMessage.PreVoteReply(currentTerm, false));
+                return;
+            }
+        }
         // A pre-vote carries a term nobody has entered yet, and so does a granted reply to one: neither may move this
         // node's term. (A refused reply carries the sender's real term, which is adopted like any other.)
         boolean termIsOnlyAProposal = (message instanceof RaftMessage.PreVote
@@ -499,6 +568,354 @@ public final class RaftNode {
         } else if (message instanceof RaftMessage.TimeoutNow m) {
             onTimeoutNow(from, m);
         }
+    }
+
+    // ------------------------------------------------------------------ membership
+
+    /** What {@link #addServer} and {@link #removeServer} did. */
+    public enum ChangeResult {
+        /** The change was accepted (for an add: the server is now being caught up, and joins the voters when it is level). */
+        STARTED,
+        /** Nothing to do: the server is already a voter (add). */
+        ALREADY_MEMBER,
+        /** Nothing to do: the server is not a voter (remove). */
+        NOT_A_MEMBER,
+        NOT_LEADER,
+        /** Try again shortly: an earlier change is not committed yet, or this leader has not yet committed an entry of its own term, or a leadership transfer is under way. */
+        BUSY,
+        /** Membership changes are not switched on ({@link RaftConfig#membership()}). */
+        DISABLED,
+        /** Removing the only voter would leave a group nobody could lead. */
+        LAST_MEMBER
+    }
+
+    /** Told, on the node's own thread, which servers this node must be able to send messages to (everyone but itself). */
+    public interface MembershipListener {
+        void peersChanged(Map<Integer, String> peers);
+    }
+
+    private static final class Learner {
+        final String info;
+        final long since;
+
+        Learner(String info, long since) {
+            this.info = info;
+            this.since = since;
+        }
+    }
+
+    private record Removed(long index, long until, String info) {}
+
+    /** A learner that is still not level after this many election timeouts is dropped (the server may never have started). */
+    private static final int LEARNER_GIVE_UP_ELECTION_TIMEOUTS = 200;
+
+    public void setMembershipListener(MembershipListener listener) {
+        this.membershipListener = listener;
+        notifyPeers();
+    }
+
+    /** The voting servers of the membership in force, with their address texts. This node is in it unless it is a joiner or was removed. */
+    public Map<Integer, String> members() {
+        return active.members();
+    }
+
+    /** True if this node votes: it is in the membership in force. */
+    public boolean isMember() {
+        return active.contains(id);
+    }
+
+    /** True while the latest membership entry in this node's log is not yet committed. */
+    public boolean configChangePending() {
+        return !configLog.isEmpty() && configLog.lastKey() > commitIndex;
+    }
+
+    /** How many times the membership in force changed since this node started (entries added to its log, and their undoing). */
+    public long membershipChanges() {
+        return membershipChanges;
+    }
+
+    /** Servers this leader is catching up before they get a vote. */
+    public Set<Integer> learnerIds() {
+        return Set.copyOf(learners.keySet());
+    }
+
+    private int selfVote() {
+        return active.contains(id) ? 1 : 0;
+    }
+
+    private Membership.Config configAt(long index) {
+        Map.Entry<Long, Membership.Config> e = configLog.floorEntry(index);
+        return e == null ? baseConfig : e.getValue();
+    }
+
+    /** Recomputes the voters and the majority from the latest membership entry in the log. */
+    private void refreshConfig() {
+        Membership.Config next = configLog.isEmpty() ? baseConfig : configLog.lastEntry().getValue();
+        if (next.equals(active)) {
+            return;
+        }
+        Membership.Config old = active;
+        active = next;
+        List<Integer> voters = new ArrayList<>();
+        for (int member : next.ids()) {
+            if (member != id) {
+                voters.add(member);
+            }
+        }
+        peers = List.copyOf(voters);
+        majority = next.size() / 2 + 1;
+        if (old != null) {
+            membershipChanges++;
+            if (role == Role.LEADER) {
+                syncLeaderState(old);
+            }
+        }
+        notifyPeers();
+    }
+
+    private void syncLeaderState(Membership.Config old) {
+        long next = storage.lastIndex() + 1;
+        for (int peer : peers) {
+            learners.remove(peer); // a learner that has just become a voter keeps the progress it made
+            nextIndex.putIfAbsent(peer, next);
+            matchIndex.putIfAbsent(peer, 0L);
+        }
+        long index = configLog.isEmpty() ? 0 : configLog.lastKey();
+        for (Map.Entry<Integer, String> e : old.members().entrySet()) {
+            int gone = e.getKey();
+            if (gone != id && !active.contains(gone)) {
+                // keep telling it, so that it learns it was removed and stays quiet instead of campaigning
+                removedPending.put(gone, new Removed(index, ticks + 3L * config.electionTimeoutMaxTicks(), e.getValue()));
+                nextIndex.putIfAbsent(gone, next);
+                matchIndex.putIfAbsent(gone, 0L);
+            }
+        }
+        forgetNonTargets();
+    }
+
+    private void forgetNonTargets() {
+        nextIndex.keySet().removeIf(k -> !isTarget(k));
+        matchIndex.keySet().removeIf(k -> !isTarget(k));
+        ackedRound.keySet().removeIf(k -> !isTarget(k));
+        snapshotSends.keySet().removeIf(k -> !isTarget(k));
+    }
+
+    private boolean isTarget(int server) {
+        return peers.contains(server) || learners.containsKey(server) || removedPending.containsKey(server);
+    }
+
+    private void notifyPeers() {
+        if (membershipListener == null) {
+            return;
+        }
+        Map<Integer, String> all = new TreeMap<>();
+        for (Map.Entry<Integer, String> e : active.members().entrySet()) {
+            if (e.getKey() != id) {
+                all.put(e.getKey(), e.getValue());
+            }
+        }
+        for (Map.Entry<Integer, Learner> e : learners.entrySet()) {
+            all.put(e.getKey(), e.getValue().info);
+        }
+        for (Map.Entry<Integer, Removed> e : removedPending.entrySet()) {
+            all.put(e.getKey(), e.getValue().info());
+        }
+        membershipListener.peersChanged(all);
+    }
+
+    /** Rebuilds the membership log from the entries after the snapshot. Used at start and after a snapshot is installed. */
+    private void rebuildConfigFromLog() {
+        configLog.clear();
+        if (membershipEnabled) {
+            for (long i = storage.snapshotIndex() + 1; i <= storage.lastIndex(); i++) {
+                LogEntry entry = storage.entry(i);
+                if (Membership.isEntry(entry.command())) {
+                    configLog.put(i, Membership.decodeEntry(entry.command()));
+                }
+            }
+        }
+        refreshConfig();
+    }
+
+    private void noteTruncated(long fromIndex) {
+        if (membershipEnabled && !configLog.tailMap(fromIndex, true).isEmpty()) {
+            configLog.tailMap(fromIndex, true).clear();
+            refreshConfig();
+        }
+    }
+
+    private void noteAppended(long firstIndex, List<LogEntry> added) {
+        if (!membershipEnabled) {
+            return;
+        }
+        boolean any = false;
+        for (int i = 0; i < added.size(); i++) {
+            byte[] command = added.get(i).command();
+            if (Membership.isEntry(command)) {
+                configLog.put(firstIndex + i, Membership.decodeEntry(command));
+                any = true;
+            }
+        }
+        if (any) {
+            refreshConfig();
+        }
+    }
+
+    /** After a snapshot at {@code index}: entries up to it are gone from the log, so their membership is folded into the base. */
+    private void compactConfigLog(long index) {
+        if (!membershipEnabled) {
+            return;
+        }
+        Membership.Config atIndex = configAt(index);
+        configLog.headMap(index, true).clear();
+        baseConfig = atIndex;
+    }
+
+    private boolean canStartChange() {
+        if (!config.faults().contains(RaftConfig.Fault.MEMBERSHIP_ALLOW_CONCURRENT_CHANGES) && configChangePending()) {
+            return false;
+        }
+        if (commitIndex < termStartIndex) {
+            return false; // a new leader may not change membership before an entry of its own term is committed (Ongaro, 2015)
+        }
+        return transferTarget == -1;
+    }
+
+    /**
+     * Adds server {@code newId} to the voters (one server at a time: Raft thesis chapter 4). The leader first replicates to it
+     * as a non-voting <b>learner</b>, so a slow or empty server cannot stall commits, and only when it is level appends the
+     * membership entry. That entry takes effect on every server as soon as it is in its log, and the change is complete when
+     * it commits. Returns at once; the caller watches {@link #members()}. The new server must be running as a joiner (see the
+     * constructor) and reachable through the {@link MembershipListener}'s address text {@code info}.
+     */
+    public ChangeResult addServer(int newId, String info) {
+        if (!membershipEnabled) {
+            return ChangeResult.DISABLED;
+        }
+        if (role != Role.LEADER) {
+            return ChangeResult.NOT_LEADER;
+        }
+        if (active.contains(newId)) {
+            return ChangeResult.ALREADY_MEMBER;
+        }
+        if (newId == id) {
+            return ChangeResult.BUSY; // this leader is on its way out; it cannot add itself back, another leader can once it has gone
+        }
+        if (learners.containsKey(newId)) {
+            return ChangeResult.STARTED; // already being caught up
+        }
+        if (transferTarget != -1) {
+            return ChangeResult.BUSY;
+        }
+        learners.put(newId, new Learner(info, ticks));
+        nextIndex.put(newId, storage.lastIndex() + 1);
+        matchIndex.put(newId, 0L);
+        notifyPeers();
+        sendAppend(newId);
+        if (config.faults().contains(RaftConfig.Fault.MEMBERSHIP_SKIP_LEARNER_CATCHUP)) {
+            maybePromoteLearners();
+        }
+        return ChangeResult.STARTED;
+    }
+
+    /**
+     * Removes server {@code oldId} from the voters, one server at a time. The leader may remove itself: it then keeps leading
+     * until the entry commits (counting only the remaining servers), asks the most up-to-date one to take over, and steps down.
+     * A server that is only a learner is simply dropped.
+     */
+    public ChangeResult removeServer(int oldId) {
+        if (!membershipEnabled) {
+            return ChangeResult.DISABLED;
+        }
+        if (role != Role.LEADER) {
+            return ChangeResult.NOT_LEADER;
+        }
+        if (learners.remove(oldId) != null) {
+            forgetNonTargets();
+            notifyPeers();
+            return ChangeResult.STARTED;
+        }
+        if (!active.contains(oldId)) {
+            return ChangeResult.NOT_A_MEMBER;
+        }
+        if (active.size() == 1) {
+            return ChangeResult.LAST_MEMBER;
+        }
+        if (!canStartChange()) {
+            return ChangeResult.BUSY;
+        }
+        proposeConfig(active.without(oldId));
+        return ChangeResult.STARTED;
+    }
+
+    private void proposeConfig(Membership.Config next) {
+        storage.append(List.of(new LogEntry(currentTerm, next.encodeEntry())));
+        configLog.put(storage.lastIndex(), next);
+        refreshConfig();
+        broadcastAppend();
+        advanceCommit();
+    }
+
+    /** Leader, once a tick: drop learners that never caught up, forget removed servers that were told long enough, promote learners that are level. */
+    private void housekeepMembership() {
+        if (!learners.isEmpty()) {
+            long giveUp = (long) LEARNER_GIVE_UP_ELECTION_TIMEOUTS * config.electionTimeoutMaxTicks();
+            if (learners.values().removeIf(l -> ticks - l.since > giveUp)) {
+                forgetNonTargets();
+                notifyPeers();
+            }
+        }
+        if (!removedPending.isEmpty() && removedPending.values().removeIf(r -> ticks > r.until())) {
+            forgetNonTargets();
+            notifyPeers();
+        }
+        maybePromoteLearners();
+    }
+
+    /** Leader, after a reply from {@code from} made progress. */
+    private void noteProgressOf(int from) {
+        Removed removed = removedPending.get(from);
+        if (removed != null && matchIndex.get(from) >= removed.index()) {
+            removedPending.remove(from); // it holds the entry that removes it
+            forgetNonTargets();
+            notifyPeers();
+        }
+        maybePromoteLearners();
+    }
+
+    private void maybePromoteLearners() {
+        if (role != Role.LEADER || learners.isEmpty() || !canStartChange()) {
+            return;
+        }
+        boolean skip = config.faults().contains(RaftConfig.Fault.MEMBERSHIP_SKIP_LEARNER_CATCHUP);
+        for (Map.Entry<Integer, Learner> e : new ArrayList<>(learners.entrySet())) {
+            long match = matchIndex.getOrDefault(e.getKey(), 0L);
+            boolean level = match > 0 && storage.lastIndex() - match <= config.maxEntriesPerMessage();
+            if (skip || level) {
+                proposeConfig(active.with(e.getKey(), e.getValue().info)); // one change at a time: the rest wait
+                return;
+            }
+        }
+    }
+
+    /** Leader only: the entry that removes this leader has committed. Hand over to the most up-to-date server and stop leading. */
+    private void afterCommitAdvanced() {
+        if (role != Role.LEADER || active.contains(id) || configLog.isEmpty() || commitIndex < configLog.lastKey()) {
+            return;
+        }
+        int best = -1;
+        long bestMatch = -1;
+        for (int peer : peers) {
+            long match = matchIndex.getOrDefault(peer, 0L);
+            if (match > bestMatch) {
+                best = peer;
+                bestMatch = match;
+            }
+        }
+        if (best != -1) {
+            transport.send(best, new RaftMessage.TimeoutNow(currentTerm));
+        }
+        becomeFollower(currentTerm, -1);
     }
 
     // ------------------------------------------------------------------ leadership transfer
@@ -548,6 +965,9 @@ public final class RaftNode {
         boolean fromMyLeader = role == Role.FOLLOWER && from == leaderId && m.term() == currentTerm;
         if (!fromMyLeader && !config.faults().contains(RaftConfig.Fault.TIMEOUT_NOW_FROM_ANYONE)) {
             return; // not from the leader this node follows, or from an old term: ignore
+        }
+        if (membershipEnabled && !active.contains(id)) {
+            return; // not a voter
         }
         timeoutNowReceived++;
         startElection();
@@ -610,7 +1030,8 @@ public final class RaftNode {
     }
 
     private void onPreVoteReply(int from, RaftMessage.PreVoteReply m) {
-        if (!preCandidate || role != Role.FOLLOWER || !m.granted() || m.term() != currentTerm + 1) {
+        if (!preCandidate || role != Role.FOLLOWER || !m.granted() || m.term() != currentTerm + 1
+                || (membershipEnabled && !peers.contains(from))) {
             return;
         }
         preVotesGranted.add(from);
@@ -660,7 +1081,8 @@ public final class RaftNode {
     }
 
     private void onRequestVoteReply(int from, RaftMessage.RequestVoteReply m) {
-        if (role != Role.CANDIDATE || m.term() != currentTerm || !m.voteGranted()) {
+        if (role != Role.CANDIDATE || m.term() != currentTerm || !m.voteGranted()
+                || (membershipEnabled && !peers.contains(from))) {
             return;
         }
         votesGranted.add(from);
@@ -673,6 +1095,8 @@ public final class RaftNode {
         role = Role.LEADER;
         leaderId = id;
         transferTarget = -1;
+        learners.clear();
+        removedPending.clear();
         heartbeatElapsed = 0;
         quorumElapsed = 0;
         heardFrom.clear();
@@ -707,6 +1131,8 @@ public final class RaftNode {
         if (wasLeader) {
             failPendingReads();
             snapshotSends.clear();
+            learners.clear();
+            removedPending.clear();
         }
     }
 
@@ -766,8 +1192,10 @@ public final class RaftNode {
         if (config.faults().contains(RaftConfig.Fault.TRUNCATE_ON_EVERY_APPEND)) {
             if (storage.lastIndex() > prevIndex) {
                 storage.truncateFrom(prevIndex + 1);
+                noteTruncated(prevIndex + 1);
             }
             storage.append(entries);
+            noteAppended(prevIndex + 1, entries);
         } else {
             long index = prevIndex;
             for (int i = 0; i < entries.size(); i++) {
@@ -777,8 +1205,11 @@ public final class RaftNode {
                         continue; // already have this entry (a duplicate or reordered message)
                     }
                     storage.truncateFrom(index); // a real conflict: the leader's log wins
+                    noteTruncated(index);
                 }
-                storage.append(entries.subList(i, entries.size()));
+                List<LogEntry> added = entries.subList(i, entries.size());
+                storage.append(added);
+                noteAppended(index, added);
                 break;
             }
         }
@@ -799,9 +1230,20 @@ public final class RaftNode {
         for (int peer : peers) {
             sendAppend(peer);
         }
+        if (!learners.isEmpty() || !removedPending.isEmpty()) {
+            for (int peer : List.copyOf(learners.keySet())) {
+                sendAppend(peer);
+            }
+            for (int peer : List.copyOf(removedPending.keySet())) {
+                sendAppend(peer);
+            }
+        }
     }
 
     private void sendAppend(int peer) {
+        if (role != Role.LEADER) {
+            return;
+        }
         long next = nextIndex.get(peer);
         if (next <= storage.snapshotIndex()) {
             sendSnapshot(peer); // the entries this follower needs were compacted away
@@ -908,8 +1350,13 @@ public final class RaftNode {
         byte[] state = java.util.Arrays.copyOf(incoming.buffer, incoming.received);
         long snapshotTerm = incoming.lastTerm;
         incoming = null;
-        stateMachine.restore(state);     // throws before changing anything if the state is unusable
-        storage.installSnapshot(index, snapshotTerm, state); // durable before we acknowledge
+        Membership.Unwrapped wrapped = Membership.unwrapSnapshot(state);
+        stateMachine.restore(wrapped != null ? wrapped.state() : state); // throws before changing anything if the state is unusable
+        storage.installSnapshot(index, snapshotTerm, state); // durable before we acknowledge (with the membership header, so it can be passed on)
+        if (wrapped != null) {
+            baseConfig = wrapped.config();
+        }
+        rebuildConfigFromLog();
         commitIndex = index;
         lastApplied = index;
         snapshotsInstalled++;
@@ -919,6 +1366,9 @@ public final class RaftNode {
     private void onAppendEntriesReply(int from, RaftMessage.AppendEntriesReply m) {
         if (role != Role.LEADER || m.term() != currentTerm) {
             return; // stale, or this node is no longer leading
+        }
+        if (!nextIndex.containsKey(from)) {
+            return; // a reply from a server this leader no longer replicates to
         }
         ackedRound.merge(from, m.readRound(), Math::max); // max(): a delayed reply never lowers what is proven
         handleAppendReply(from, m);
@@ -940,6 +1390,9 @@ public final class RaftNode {
                 nextIndex.put(from, match + 1);
             }
             advanceCommit();
+            if (role != Role.LEADER) {
+                return; // that commit removed this leader from the group and it stepped down
+            }
             if (from == transferTarget && matchIndex.get(from) >= storage.lastIndex()) {
                 sendTimeoutNow(); // the target now holds every entry this leader has
             }
@@ -948,6 +1401,9 @@ public final class RaftNode {
             // multiply; the heartbeat retries anything else.
             if (match > before && nextIndex.get(from) <= storage.lastIndex()) {
                 sendAppend(from);
+            }
+            if (membershipEnabled) {
+                noteProgressOf(from); // last: it may stop replicating to this server, which forgets its progress
             }
             return;
         }
@@ -982,7 +1438,7 @@ public final class RaftNode {
                     && !config.faults().contains(RaftConfig.Fault.COMMIT_OLD_TERMS_BY_COUNTING)) {
                 break; // only entries of the current term are committed by counting replicas (Raft section 5.4.2)
             }
-            int replicas = 1;
+            int replicas = selfVote();
             for (int peer : peers) {
                 if (matchIndex.get(peer) >= n) {
                     replicas++;
@@ -991,6 +1447,9 @@ public final class RaftNode {
             if (replicas >= majority) {
                 commitIndex = n;
                 applyCommitted();
+                if (membershipEnabled) {
+                    afterCommitAdvanced();
+                }
                 return;
             }
         }
@@ -1003,7 +1462,7 @@ public final class RaftNode {
             boolean snapshotDue = snapshotDue();
             byte[] early = snapshotDue && config.faults().contains(RaftConfig.Fault.SNAPSHOT_BEFORE_APPLY)
                     ? snapshotState() : null;
-            if (!entry.isNoop()) {
+            if (!entry.isNoop() && !(membershipEnabled && Membership.isEntry(entry.command()))) {
                 stateMachine.apply(lastApplied, entry.command());
             }
             if (snapshotDue) {
@@ -1019,6 +1478,9 @@ public final class RaftNode {
 
     private byte[] snapshotState() {
         byte[] state = stateMachine.snapshot();
+        if (membershipEnabled) {
+            state = Membership.wrapSnapshot(configAt(lastApplied), state);
+        }
         return state.length > maxSnapshotBytes ? null : state;
     }
 
@@ -1035,6 +1497,7 @@ public final class RaftNode {
         }
         storage.installSnapshot(lastApplied, storage.termAt(lastApplied), state);
         snapshotsTaken++;
+        compactConfigLog(lastApplied);
     }
 
     /**
@@ -1049,10 +1512,14 @@ public final class RaftNode {
         long index = lastApplied;
         long term = storage.termAt(index);
         StateMachine.SnapshotCapture capture = stateMachine.captureSnapshot();
+        Membership.Config configAtIndex = membershipEnabled ? configAt(index) : null; // frozen now, with the state
         snapshotInFlight = true;
         snapshotWorker.submit(() -> {
             try {
                 byte[] state = capture.serialize();
+                if (configAtIndex != null) {
+                    state = Membership.wrapSnapshot(configAtIndex, state);
+                }
                 if (state.length > maxSnapshotBytes) {
                     return new SnapshotOutcome(null, true, null);
                 }
@@ -1076,6 +1543,7 @@ public final class RaftNode {
         // A snapshot at or after this one may have been installed from a leader meanwhile; then this one is simply old.
         if (storage.commitSnapshot(outcome.prepared())) {
             snapshotsTaken++;
+            compactConfigLog(outcome.prepared().index());
         }
         // Writes that were applied while this one ran were each "due" but could not start. If nothing more is applied
         // (the cluster went idle) no later apply would start the next one, and the log would stay longer than

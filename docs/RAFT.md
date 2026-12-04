@@ -241,6 +241,10 @@ clients; the loopback numbers above are for a 3-server group on one machine and 
 The admin request is unauthenticated beyond the group's client secret, if one is set. It is a one-shot request: if the
 target is down or cannot catch up, the transfer silently times out and the caller sees only that the leader did not change.
 
+## Membership changes
+
+One server at a time, with learner catch-up; Raft core and simulator only so far. See [MEMBERSHIP.md](MEMBERSHIP.md).
+
 ## Network partitions on real servers (`RealPartitionLinearizabilityTest`)
 
 Five real servers over real TCP and real files; the partition is made by dropping the peer messages between the two
@@ -274,7 +278,7 @@ the full suite of 569 tests). On the 2-CPU Windows laptop the full suite gave 66
   servers; the starting writes are now recorded.
 
 Not claimed: partitions here are made inside the servers (messages dropped), not at the network layer; only 5-server
-groups (3 for the one-way cut), fixed random seeds, short runs (a few seconds per scenario); no membership changes; the
+groups (3 for the one-way cut), fixed random seeds, short runs (a few seconds per scenario); membership changes are not in these runs; the
 Docker runs in docs/DOCKER.md are a separate and less clean result.
 
 ## What this does NOT claim
@@ -284,7 +288,7 @@ Docker runs in docs/DOCKER.md are a separate and less clean result.
 - TLS for the replicated mode is optional (`--tls-*` options, see SECURITY.md) and its cost is unmeasured. Without it, peer and client traffic is not encrypted.
 - By default reads go through the log, so they are as costly as writes. `--read-mode read-index` avoids that (READ_INDEX.md); its gain is measured, and only clear with fsync on and few clients. There is no lease optimisation.
 - Snapshots and log compaction exist (SNAPSHOTS.md); a snapshot is sent in chunks and limited to 128 MiB (SNAPSHOTS.md).
-- The group is fixed; servers cannot be added or removed while it runs.
+- On real servers the group is fixed. Adding and removing a server works in the Raft core and simulator only (MEMBERSHIP.md).
 
 ## Why not a monitor-based failover or data migration
 

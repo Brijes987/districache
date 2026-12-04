@@ -157,7 +157,17 @@ final class Chaos {
             return false;
         }
         long applied = -1;
-        for (int i = 0; i < cluster.n; i++) {
+        // the voters of the membership in force (every server in a fixed group); a removed server is no longer kept level
+        int leader = cluster.leader();
+        java.util.Collection<Integer> voters = new ArrayList<>();
+        if (leader >= 0) {
+            voters.addAll(cluster.node(leader).members().keySet());
+        } else {
+            for (int i = 0; i < cluster.n; i++) {
+                voters.add(i);
+            }
+        }
+        for (int i : voters) {
             RaftNode node = cluster.node(i);
             if (node == null || node.lastApplied() < finalIndex || (applied >= 0 && node.lastApplied() != applied)) {
                 return false;

@@ -29,6 +29,14 @@ class SnapshotClusterTest {
         }
     }
 
+    /**
+     * Snapshots are taken one at a time in the background, so how many are taken while 400 writes arrive depends on how fast
+     * the disk is: measured in the sandbox with a 25-entry interval, 16 when a snapshot is instant, 9 at 20 ms, 2 at 60 ms and
+     * at 150 ms, each time with the log still bounded. (On the Windows laptop one run got 2 and failed an earlier check for 5
+     * or more.) What must hold is that compaction repeats and the log stays bounded, so 2 is the floor.
+     */
+    private static final int MIN_SNAPSHOTS = 2;
+
     @Test
     void theLogOnEveryServerStaysBoundedWhileTheDataKeepsGrowing() throws Exception {
         try (TestCluster cluster = new TestCluster(3, null, null, false)) {
@@ -53,7 +61,7 @@ class SnapshotClusterTest {
             TestCluster.await(() -> {
                 for (int i = 0; i < 3; i++) {
                     NodeRuntime rt = cluster.servers[i].runtimeForMetrics();
-                    if (rt.snapshotsTaken() + rt.snapshotsInstalled() < 5
+                    if (rt.snapshotsTaken() + rt.snapshotsInstalled() < MIN_SNAPSHOTS
                             || rt.lastLogIndex() - rt.snapshotIndex() > 25 + 5) {
                         return false;
                     }
@@ -64,7 +72,7 @@ class SnapshotClusterTest {
             for (int i = 0; i < 3; i++) {
                 NodeRuntime rt = cluster.servers[i].runtimeForMetrics();
                 long inLog = rt.lastLogIndex() - rt.snapshotIndex();
-                assertTrue(rt.snapshotsTaken() + rt.snapshotsInstalled() >= 5, "server " + i + " took snapshots");
+                assertTrue(rt.snapshotsTaken() + rt.snapshotsInstalled() >= MIN_SNAPSHOTS, "server " + i + " took snapshots");
                 assertTrue(inLog <= 25 + 5, "server " + i + " holds " + inLog + " entries in its log");
                 Path dir = cluster.root.resolve("node" + i);
                 assertTrue(Files.exists(dir.resolve("raft.snapshot")));

@@ -54,12 +54,15 @@ final class ReplicatedChaos {
     private final List<long[]> acknowledged = new ArrayList<>();
     private final Result result = new Result();
     private boolean accepting = true;
+    private Plan plan;
+    private final Random membershipRandom;
     private final boolean readsSkipTheLog; // a read-index GET is not a log entry, so it is not "executed" anywhere
 
     private ReplicatedChaos(ReplicatedHarness h, long seed, boolean readsSkipTheLog) {
         this.h = h;
         this.readsSkipTheLog = readsSkipTheLog;
         this.random = new Random(seed * 31 + 5);
+        this.membershipRandom = new Random(seed * 131 + 7);
         for (int c = 1; c <= 4; c++) {
             clients.add(new Client(c));
         }
@@ -100,12 +103,24 @@ final class ReplicatedChaos {
         return run(seed, steps, faults, config, fault, storageDir, endStateChecks, batching, readMode, snapshotDelaySteps, 0);
     }
 
+    /** Membership changes during the run: {@code capacity} server slots, the first {@code initial} of them the first members. */
+    record Plan(int capacity, int initial, double changeRate) {}
+
     /** @param transferRate chance per tick that the leader is asked to hand over leadership (0: never) */
     static Result run(long seed, int steps, Chaos.Profile faults, RaftConfig config, ReplicatedCache.Fault fault,
             Path storageDir, boolean endStateChecks, boolean batching, ReplicatedCache.ReadMode readMode,
             int snapshotDelaySteps, double transferRate) {
-        int n = seed % 2 == 0 ? 3 : 5;
-        ReplicatedHarness h = new ReplicatedHarness(n, seed, config, storageDir, batching, readMode, snapshotDelaySteps);
+        return run(seed, steps, faults, config, fault, storageDir, endStateChecks, batching, readMode, snapshotDelaySteps,
+                transferRate, null);
+    }
+
+    /** @param plan servers are added to and removed from the group during the run (null: a fixed group) */
+    static Result run(long seed, int steps, Chaos.Profile faults, RaftConfig config, ReplicatedCache.Fault fault,
+            Path storageDir, boolean endStateChecks, boolean batching, ReplicatedCache.ReadMode readMode,
+            int snapshotDelaySteps, double transferRate, Plan plan) {
+        int n = plan != null ? plan.capacity() : seed % 2 == 0 ? 3 : 5;
+        int initial = plan != null ? plan.initial() : n;
+        ReplicatedHarness h = new ReplicatedHarness(n, initial, seed, config, storageDir, batching, readMode, snapshotDelaySteps);
         if (fault != null) {
             h.faultForAllNodes = fault;
             for (ReplicatedCache c : h.caches) {
@@ -113,8 +128,12 @@ final class ReplicatedChaos {
             }
         }
         ReplicatedChaos run = new ReplicatedChaos(h, seed, readMode == ReplicatedCache.ReadMode.READ_INDEX);
+        run.plan = plan;
         Chaos chaos = new Chaos(h.cluster, seed);
-        chaos.beforeStep = run::tick;
+        chaos.beforeStep = () -> {
+            run.tick();
+            run.changeMembership();
+        };
         chaos.transferRate = transferRate;
         Chaos.Profile noRandomProposals = new Chaos.Profile(0, faults.crashRate(), faults.restartRate(),
                 faults.partitionRate(), faults.healRate(), faults.networkChangeRate());
@@ -132,6 +151,36 @@ final class ReplicatedChaos {
             run.check();
         }
         return run.result;
+    }
+
+    /** With the plan's probability, asks the current leader to remove a server or to add one (starting it first if it never ran). */
+    private void changeMembership() {
+        if (plan == null || membershipRandom.nextDouble() >= plan.changeRate()) {
+            return;
+        }
+        int leader = h.cluster.leader();
+        if (leader < 0) {
+            return;
+        }
+        java.util.List<Integer> members = new ArrayList<>(h.cluster.node(leader).members().keySet());
+        if (members.size() > 2 && membershipRandom.nextBoolean()) {
+            h.cluster.removeServer(leader, members.get(membershipRandom.nextInt(members.size())));
+            return;
+        }
+        java.util.List<Integer> others = new ArrayList<>();
+        for (int i = 0; i < plan.capacity(); i++) {
+            if (!members.contains(i)) {
+                others.add(i);
+            }
+        }
+        if (others.isEmpty()) {
+            return;
+        }
+        int slot = others.get(membershipRandom.nextInt(others.size()));
+        if (!h.cluster.exists(slot)) {
+            h.cluster.startJoiner(slot);
+        }
+        h.cluster.addServer(leader, slot);
     }
 
     private void tick() {
@@ -163,42 +212,44 @@ final class ReplicatedChaos {
             return h.fullyApplied();
         }, 8_000);
         if (!settled) {
-            throw h.cluster.violation("clients or servers did not settle after the faults ended");
+            throw h.cluster.violation("clients or servers did not settle after the faults ended; servers:" + h.cluster.describeNodes());
         }
     }
 
     /** Replicas identical; no request executed twice anywhere; every acknowledged request executed everywhere. */
     private void check() {
-        int n = h.caches.length;
         h.cluster.deepCheck();
-        Map<String, String> reference = h.caches[0].contents();
-        for (int i = 1; i < n; i++) {
+        // the voters at the end (all servers, in a fixed group): a server that was removed stopped being kept up to date
+        java.util.List<Integer> voters = new ArrayList<>(h.cluster.node(h.cluster.leader()).members().keySet());
+        int first = voters.get(0);
+        Map<String, String> reference = h.caches[first].contents();
+        for (int i : voters) {
             if (!reference.equals(h.caches[i].contents())) {
-                throw h.cluster.violation("node " + i + " holds different data than node 0");
+                throw h.cluster.violation("node " + i + " holds different data than node " + first);
             }
         }
         int executed = 0;
         for (Client c : clients) {
             for (long s = 1; s <= c.seq; s++) {
-                for (int i = 0; i < n; i++) {
+                for (int i : voters) {
                     int times = h.caches[i].executions(c.id, s);
                     if (times > 1) {
                         throw h.cluster.violation("request " + c.id + ":" + s + " was executed " + times
                                 + " times on node " + i);
                     }
                 }
-                executed += h.caches[0].executions(c.id, s);
+                executed += h.caches[first].executions(c.id, s);
             }
         }
         for (long[] ack : acknowledged) {
-            for (int i = 0; i < n; i++) {
+            for (int i : voters) {
                 if (h.caches[i].executions(ack[0], ack[1]) != 1) {
                     throw h.cluster.violation("acknowledged request " + ack[0] + ":" + ack[1]
                             + " was not executed on node " + i);
                 }
             }
         }
-        result.duplicatesInLog = Math.max(0, h.cluster.applied(0).size() - executed);
+        result.duplicatesInLog = Math.max(0, h.cluster.applied(first).size() - executed);
         result.acknowledged = acknowledged.size();
     }
 
